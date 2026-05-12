@@ -26,6 +26,55 @@ interface MoemailMessageResponse {
   received_at: number;
 }
 
+// Address to JWT mapping for Kiro compatibility
+// Use file-based storage to persist across restarts
+import * as fs from 'fs';
+import * as path from 'path';
+
+const MAPPING_FILE = path.join(process.cwd(), '.address-jwt-mapping.json');
+
+class AddressJwtStore {
+  private map: Map<string, string>;
+
+  constructor() {
+    this.map = new Map();
+    this.load();
+  }
+
+  private load() {
+    try {
+      if (fs.existsSync(MAPPING_FILE)) {
+        const data = fs.readFileSync(MAPPING_FILE, 'utf-8');
+        const obj = JSON.parse(data);
+        this.map = new Map(Object.entries(obj));
+        console.log(`[AddressJwtStore] Loaded ${this.map.size} mappings from file`);
+      }
+    } catch (err) {
+      console.error('[AddressJwtStore] Failed to load mappings:', err);
+    }
+  }
+
+  private save() {
+    try {
+      const obj = Object.fromEntries(this.map);
+      fs.writeFileSync(MAPPING_FILE, JSON.stringify(obj, null, 2));
+    } catch (err) {
+      console.error('[AddressJwtStore] Failed to save mappings:', err);
+    }
+  }
+
+  set(address: string, jwt: string) {
+    this.map.set(address, jwt);
+    this.save();
+  }
+
+  get(address: string): string | undefined {
+    return this.map.get(address);
+  }
+}
+
+const addressJwtStore = new AddressJwtStore();
+
 export class MoemailFormat implements FrontendFormat {
   readonly name = 'moemail';
 
@@ -49,6 +98,115 @@ export class MoemailFormat implements FrontendFormat {
   }
 
   registerRoutes(router: Router, adapter: BackendAdapter): void {
+    // Kiro compatibility: config endpoint
+    router.get('/api/config', async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const settings = await adapter.getOpenSettings();
+        res.json({
+          defaultRole: 'CIVILIAN',
+          emailDomains: settings.domains?.join(',') || config.defaultDomain || '',
+          adminContact: '',
+          maxEmails: '10'
+        });
+      } catch (error) {
+        next(error);
+      }
+    });
+
+    // Kiro compatibility: create email
+    router.post('/api/mail/create', async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const { name, domain } = req.body;
+        const emailName = name || Math.random().toString(36).substring(2, 10);
+        const emailDomain = domain || config.defaultDomain || '';
+        if (!emailDomain) {
+          res.status(400).json({ error: 'No domain specified' });
+          return;
+        }
+        const created = await adapter.createAddress(emailName, emailDomain);
+        console.log(`[Kiro] Created email: ${created.address}, JWT: ${created.jwt.substring(0, 20)}...`);
+        addressJwtStore.set(created.address, created.jwt);
+        res.json({ id: created.jwt, email: created.address });
+      } catch (error) {
+        next(error);
+      }
+    });
+
+    // Kiro compatibility: get messages by address
+    router.get('/api/mail/messages', async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const address = req.query.address as string;
+        if (!address) {
+          res.status(400).json({ error: 'Missing address parameter' });
+          return;
+        }
+        const jwt = addressJwtStore.get(address);
+        console.log(`[Kiro] Query messages for ${address}, JWT found: ${!!jwt}`);
+        if (!jwt) {
+          console.log(`[Kiro] No JWT mapping found, returning empty array`);
+          res.json([]);
+          return;
+        }
+        try {
+          const result = await adapter.listParsedMails(jwt, 20, 0);
+          console.log(`[Kiro] Backend returned ${result.results.length} messages`);
+          const messages = result.results.map(mapParsedMailToMoemailMessage);
+          res.json(messages);
+        } catch (err: any) {
+          console.log(`[Kiro] Backend error: ${err?.statusCode} - ${err?.message}`);
+          if (err?.statusCode === 404) {
+            // Try raw mails API as fallback
+            try {
+              console.log(`[Kiro] Trying raw mails API as fallback...`);
+              const rawResult = await adapter.listMails(jwt, 20, 0);
+              console.log(`[Kiro] Raw mails API returned ${rawResult.results.length} messages`);
+              // Convert raw mails to parsed format
+              const messages = rawResult.results.map((mail: any) => {
+                // Extract text from raw email content
+                let content = mail.raw || '';
+                let subject = '';
+
+                // Try to extract subject from raw email headers
+                const subjectMatch = content.match(/^Subject:\s*(.+?)$/m);
+                if (subjectMatch) {
+                  subject = subjectMatch[1].trim();
+                }
+
+                // Remove headers and get body content
+                const bodyStart = content.indexOf('\r\n\r\n');
+                if (bodyStart > 0) {
+                  content = content.substring(bodyStart + 4);
+                }
+
+                console.log(`[Kiro] Mail ${mail.id}: subject="${subject}", content length=${content.length}`);
+
+                return {
+                  id: String(mail.id),
+                  from_address: mail.source,
+                  to_address: mail.address,
+                  subject: subject,
+                  content: content,
+                  html: content,
+                  sent_at: Date.parse(mail.created_at) || Date.now(),
+                  received_at: Date.parse(mail.created_at) || Date.now()
+                };
+              });
+              res.json(messages);
+              return;
+            } catch (rawErr: any) {
+              console.log(`[Kiro] Raw mails API also failed: ${rawErr?.statusCode}`);
+            }
+            console.log(`[Kiro] Both APIs failed, returning empty array`);
+            res.json([]);
+            return;
+          }
+          throw err;
+        }
+      } catch (error) {
+        next(error);
+      }
+    });
+
     router.post('/api/emails/generate', async (req: Request<{}, { id: string; email: string }, MoemailGenerateRequestBody>, res: Response, next: NextFunction) => {
       try {
         const { name, domain } = req.body;
